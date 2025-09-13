@@ -108,6 +108,40 @@ var (
 	dumpConfig       = envknob.Bool("HEADSCALE_DEBUG_DUMP_CONFIG")
 )
 
+func (h *Headscale) InitOrGetAuthProvider(ctx context.Context) (*AuthProvider, error) {
+	if h.authProvider != nil {
+		return &h.authProvider, nil
+	}
+
+	var authProvider AuthProvider
+	authProvider = NewAuthProviderWeb(h.cfg.ServerURL)
+	if h.cfg.OIDC.Issuer != "" {
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		oidcProvider, err := NewAuthProviderOIDC(
+			ctx,
+			h,
+			h.cfg.ServerURL,
+			&h.cfg.OIDC,
+		)
+		if err != nil {
+			if h.cfg.OIDC.OnlyStartIfOIDCIsAvailable {
+				return nil, err
+			} else if h.cfg.AuthSetupAllowDefer {
+				log.Warn().Err(err).Msg("failed to set up OIDC provider, deferring until I get an auth request")
+				authProvider = nil
+			} else {
+				log.Warn().Err(err).Msg("failed to set up OIDC provider, falling back to CLI based authentication")
+			}
+		} else {
+			authProvider = oidcProvider
+		}
+	}
+	h.authProvider = authProvider
+
+	return &h.authProvider, nil
+}
+
 func NewHeadscale(cfg *types.Config) (*Headscale, error) {
 	var err error
 
@@ -160,31 +194,10 @@ func NewHeadscale(cfg *types.Config) (*Headscale, error) {
 	})
 	app.ephemeralGC = ephemeralGC
 
-	var authProvider AuthProvider
-
-	authProvider = NewAuthProviderWeb(cfg.ServerURL)
-	if cfg.OIDC.Issuer != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-
-		oidcProvider, err := NewAuthProviderOIDC(
-			ctx,
-			&app,
-			cfg.ServerURL,
-			&cfg.OIDC,
-		)
-		if err != nil {
-			if cfg.OIDC.OnlyStartIfOIDCIsAvailable {
-				return nil, err
-			} else {
-				log.Warn().Err(err).Msg("failed to set up OIDC provider, falling back to CLI based authentication")
-			}
-		} else {
-			authProvider = oidcProvider
-		}
+	_, err = app.InitOrGetAuthProvider(context.Background())
+	if err != nil {
+		return nil, err
 	}
-
-	app.authProvider = authProvider
 
 	if app.cfg.TailcfgDNSConfig != nil && app.cfg.TailcfgDNSConfig.Proxied { // if MagicDNS
 		// TODO(kradalby): revisit why this takes a list.
@@ -472,12 +485,38 @@ func (h *Headscale) createRouter(apiV1Mux, apiV2Mux http.Handler) *chi.Mux {
 	r.Get("/version", h.VersionHandler)
 	r.Get("/key", h.KeyHandler)
 	r.Get("/register/{auth_id}", h.authProvider.RegisterHandler)
+ 	r.Get("/register/{registration_id}", func(writer http.ResponseWriter, req *http.Request) {
+ 		authProvider, err := h.InitOrGetAuthProvider(req.Context())
+ 		if authProvider == nil {
+ 			log.Warn().Err(err).Msg("failed to setup auth on registration request")
+ 			writer.WriteHeader(http.StatusInternalServerError)
+ 			return
+ 		}
+
+ 		h.authProvider.RegisterHandler(writer, req)
+ 	})
 	r.Get("/auth/{auth_id}", h.authProvider.AuthHandler)
 
-	if provider, ok := h.authProvider.(*AuthProviderOIDC); ok {
-		r.Get("/oidc/callback", provider.OIDCCallbackHandler)
-		r.Post("/register/confirm/{auth_id}", provider.RegisterConfirmHandler)
-	}
+	r.Get("/oidc/callback", func(writer http.ResponseWriter, req *http.Request) {
+		if h.cfg.OIDC.Issuer == "" {
+			writer.WriteHeader(http.StatusNotFound)
+			return
+		}
+
+		authProvider, err := h.InitOrGetAuthProvider(req.Context())
+		if authProvider == nil {
+			log.Warn().Err(err).Msg("failed to setup auth on registration request")
+			return
+		}
+
+		if provider, ok := (*authProvider).(*AuthProviderOIDC); ok {
+			provider.OIDCCallbackHandler(writer, req)
+			return
+		}
+
+		writer.WriteHeader(http.StatusInternalServerError)
+	})
+	r.Post("/register/confirm/{auth_id}", provider.RegisterConfirmHandler)
 
 	r.Get("/apple", h.AppleConfigMessage)
 	r.Get("/apple/{platform}", h.ApplePlatformConfig)

@@ -502,7 +502,13 @@ func (h *Headscale) handleRegisterInteractive(
 
 	log.Info().Msgf("starting node registration using auth id: %s", authID)
 
+	authProvider, err := h.InitOrGetAuthProvider(context.Background())
+	if authProvider == nil {
+		log.Error().Err(err).Msg("Failed to get auth provider when registering node")
+		return nil, fmt.Errorf("getting auth provider when registering node: %w", err)
+	}
+
 	return &tailcfg.RegisterResponse{
-		AuthURL: h.authProvider.RegisterURL(authID),
+		AuthURL: (*authProvider).RegisterURL(authID),
 	}, nil
 }

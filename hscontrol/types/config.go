@@ -141,7 +141,8 @@ type Config struct {
 	UnixSocket           string
 	UnixSocketPermission fs.FileMode
 
-	OIDC OIDCConfig
+	AuthSetupAllowDefer bool
+	OIDC                OIDCConfig
 
 	LogTail    LogTailConfig
 	Taildrop   TaildropConfig
@@ -1262,6 +1263,7 @@ func LoadServerConfig() (*Config, error) {
 		UnixSocket:           viper.GetString("unix_socket"),
 		UnixSocketPermission: util.GetFileMode("unix_socket_permission"),
 
+		AuthSetupAllowDefer: viper.GetBool("auth_setup_allow_defer"),
 		OIDC: OIDCConfig{
 			OnlyStartIfOIDCIsAvailable: viper.GetBool(
 				"oidc.only_start_if_oidc_is_available",
